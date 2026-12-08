@@ -2,6 +2,8 @@ package app.echoppe.web
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -94,11 +96,18 @@ class Extensions(private val context: Context, private val runtime: GeckoRuntime
         }, { install(onlyMissing = true) })
     }
 
-    /** Installs the missing extensions; with [onlyMissing] false, also looks for updates. */
-    fun install(onlyMissing: Boolean = false) {
+    private val handler = Handler(Looper.getMainLooper())
+
+    /**
+     * Installs the missing extensions; with [onlyMissing] false, also looks for updates. A failure is
+     * retried a few times on its own before it is shown: right after boot Gecko may not have listed an
+     * extension it already has yet, and the network may not be up.
+     */
+    fun install(onlyMissing: Boolean = false, attempt: Int = 0) {
         if (installing) return
+        handler.removeCallbacksAndMessages(null)
         installing = true
-        error = null
+        if (attempt == 0) error = null
         val failed = ArrayList<String>()
         val pending = SPECS.toMutableList()
         fun next() {
@@ -107,6 +116,10 @@ class Extensions(private val context: Context, private val runtime: GeckoRuntime
                 installing = false
                 markReady()
                 refresh()
+                if (failed.isNotEmpty() && attempt < RETRY_DELAYS_MS.size) {
+                    handler.postDelayed({ install(onlyMissing, attempt + 1) }, RETRY_DELAYS_MS[attempt])
+                    return
+                }
                 if (failed.isNotEmpty()) error = "Installation impossible : ${failed.joinToString(", ")}. Vérifie la connexion."
                 else if (!onlyMissing) prefs.edit().putLong(KEY_UPDATED, System.currentTimeMillis()).apply()
                 if (SPECS.all { it.id in installed }) prefs.edit().putBoolean(KEY_INSTALLED, true).apply()
@@ -119,7 +132,14 @@ class Extensions(private val context: Context, private val runtime: GeckoRuntime
                 else -> controller.update(have)
             }
             if (result == null) return next()
-            result.accept({ ext -> ext?.let(::adopt); next() }, { failed += spec.title; next() })
+            result.accept({ ext -> ext?.let(::adopt); next() }, {
+                // The install may have failed because the extension is in fact there (listed late).
+                controller.list().accept({ list ->
+                    val ext = list.orEmpty().firstOrNull { it.id == spec.id }
+                    if (ext != null) adopt(ext) else failed += spec.title
+                    next()
+                }, { failed += spec.title; next() })
+            })
         }
         next()
     }
@@ -209,6 +229,7 @@ class Extensions(private val context: Context, private val runtime: GeckoRuntime
         private const val KEY_UPDATED = "updated"
         private const val KEY_SETUP = "ublock_setup_done"
         private const val KEY_INSTALLED = "installed"
+        private val RETRY_DELAYS_MS = longArrayOf(2_000, 5_000, 15_000)
         private const val UPDATE_EVERY_MS = 4 * 24 * 60 * 60 * 1000L
 
         val UBLOCK = ExtensionSpec("uBlock0@raymondhill.net", "ublock-origin", "uBlock Origin", "Pubs, traqueurs, bandeaux, widgets")
